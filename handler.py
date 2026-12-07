@@ -73,6 +73,7 @@ _VECSHAPE_PIPE: Any = None
 _BOOT_METRICS: Dict[str, Any] = {}
 _JOBS_SERVED = 0
 _LOW_VRAM_PATCHED = False
+HANDLER_VERSION = "v2_fast"
 
 
 def _find_runpod_cached_snapshot(repo_id: str) -> Optional[str]:
@@ -148,17 +149,102 @@ def _install_low_vram_direct3d_patch() -> None:
     """
     Keep Direct3D-V3's three ~5 GB denoisers (512, 1024, 1536) in CPU RAM by default and
     stage ONLY the active resolution denoiser to CUDA inside sample_x0, freeing it before
-    sparse_mc_infer. Keeps peak VRAM ~10-14 GB on 32 GB RTX 5090 and leaves plenty of room
-    for VecShape + 1536^3 + CuMesh without any OOM.
+    sparse_mc_infer. Also installs CFG-interval skip, window partition + cu_seqlens GPU caches,
+    and large-mesh CPU fill_holes bypass before GPU CuMesh cleanup.
     """
     global _LOW_VRAM_PATCHED
     if _LOW_VRAM_PATCHED:
         return
 
+    import flash_attn
+    import direct3d.models.sparse_atten as sparse_atten_mod
+    import direct3d.models.sparse_dit as sparse_dit_mod
     import direct3d.pipeline as d3d_pipe_mod
+    import direct3d.utils.sparse_mc as sparse_mc_mod
     from direct3d.pipeline import Direct3DV3Pipeline
 
-    orig_sample_x0 = d3d_pipe_mod.sample_x0
+    orig_calc_window_partition = sparse_atten_mod.calc_window_partition
+    orig_fill_holes_torch = sparse_mc_mod.fill_holes_torch
+
+    window_part_cache: Dict[Tuple[int, int, Any, Any], Tuple[Any, Any, List[int]]] = {}
+    win_seqlen_cache: Dict[Tuple[int, str], Tuple[bool, Optional[torch.Tensor], int]] = {}
+    cross_seqlen_cache: Dict[Any, Tuple[torch.Tensor, int, torch.Tensor, int]] = {}
+
+    def _clear_runtime_caches() -> None:
+        window_part_cache.clear()
+        win_seqlen_cache.clear()
+        cross_seqlen_cache.clear()
+
+    def _cached_calc_window_partition(coords, window_size, shift_window=0):
+        key = (int(coords.data_ptr()), int(coords.shape[0]), window_size, shift_window)
+        cached = window_part_cache.get(key)
+        if cached is not None:
+            return cached
+        res = orig_calc_window_partition(coords, window_size, shift_window)
+        window_part_cache[key] = res
+        return res
+
+    def _fast_windowed_attn(qkv, window_size, partition):
+        fwd_indices, bwd_indices, seq_lens = partition
+        H = qkv.shape[2]
+        C = qkv.shape[3]
+        qkv_feats = qkv[fwd_indices]
+
+        dev_key = (id(fwd_indices), str(qkv.device))
+        meta = win_seqlen_cache.get(dev_key)
+        if meta is None:
+            all_eq = all(sl == window_size for sl in seq_lens)
+            if all_eq:
+                meta = (True, None, window_size)
+            else:
+                cu_seqlens = (
+                    torch.cat([torch.tensor([0]), torch.cumsum(torch.tensor(seq_lens), dim=0)], dim=0)
+                    .to(qkv.device)
+                    .int()
+                )
+                meta = (False, cu_seqlens, max(seq_lens))
+            win_seqlen_cache[dev_key] = meta
+
+        all_eq, cu_seqlens, max_sl = meta
+        if all_eq:
+            B = len(seq_lens)
+            out = flash_attn.flash_attn_qkvpacked_func(qkv_feats.reshape(B, window_size, 3, H, C))
+            out = out.reshape(B * window_size, H, C)
+        else:
+            out = flash_attn.flash_attn_varlen_qkvpacked_func(qkv_feats, cu_seqlens, max_sl)
+
+        return out[bwd_indices]
+
+    def _fast_cross_attn(q, kv, layout, layout_kv=None):
+        device = q.device
+        l_key = tuple((p.start, p.stop) for p in layout)
+        lkv_key = None if layout_kv is None else tuple((p.start, p.stop) for p in layout_kv)
+        c_key = (l_key, int(kv.shape[0]), int(kv.shape[1]), lkv_key, str(device))
+        cached = cross_seqlen_cache.get(c_key)
+        if cached is None:
+            q_seqlen = [p.stop - p.start for p in layout]
+            cu_seqlens_q = (
+                torch.cat([torch.tensor([0]), torch.cumsum(torch.tensor(q_seqlen), dim=0)]).int().to(device)
+            )
+            if layout_kv is None:
+                kv_seqlen = [kv.shape[1]] * kv.shape[0]
+            else:
+                kv_seqlen = [p.stop - p.start for p in layout_kv]
+            cu_seqlens_kv = (
+                torch.cat([torch.tensor([0]), torch.cumsum(torch.tensor(kv_seqlen), dim=0)]).int().to(device)
+            )
+            cached = (cu_seqlens_q, max(q_seqlen), cu_seqlens_kv, max(kv_seqlen))
+            cross_seqlen_cache[c_key] = cached
+
+        cu_q, max_q, cu_kv, max_kv = cached
+        kv_flat = kv.flatten(0, 1) if layout_kv is None else kv
+        out = flash_attn.flash_attn_varlen_kvpacked_func(q, kv_flat, cu_q, cu_kv, max_q, max_kv)
+        return out.reshape(q.shape[0], -1)
+
+    def _fast_fill_holes_torch(vertices, faces):
+        if len(faces) > 1_500_000:
+            return faces
+        return orig_fill_holes_torch(vertices, faces)
 
     def _staged_to(self, device):
         dev = torch.device(device)
@@ -171,12 +257,60 @@ def _install_low_vram_direct3d_patch() -> None:
         self.device = dev
         return self
 
-    def _staged_sample_x0(model, latents_index, *args, **kwargs):
+    @torch.inference_mode()
+    def _staged_sample_x0(
+        model,
+        latents_index,
+        cond: torch.Tensor,
+        generator,
+        *,
+        patch_size,
+        steps,
+        guidance_scale,
+        cfg_interval,
+        resolution: Optional[int] = None,
+        clamp_range: Tuple[float, float] = (-1.0, 1.0),
+        on_sampling_step=None,
+    ):
+        clamp_min, clamp_max = clamp_range
+        if not clamp_min <= clamp_max:
+            raise ValueError("clamp_range requires a lower bound less than or equal to its upper bound.")
         dev = latents_index.device
+        _clear_runtime_caches()
         model.to(dev)
         try:
-            return orig_sample_x0(model, latents_index, *args, **kwargs)
+            latents = torch.randn(
+                (len(latents_index), patch_size**3 * model.out_channels),
+                dtype=torch.float32,
+                device=dev,
+                generator=generator,
+            )
+            layout = [slice(0, len(latents_index))]
+            uncond = torch.zeros_like(cond) if guidance_scale > 1 else None
+            timesteps = torch.linspace(0.0, 1.0, steps + 1, device=dev)
+            low, high = cfg_interval
+            for i in range(steps):
+                t = timesteps[i]
+                t_next = timesteps[i + 1]
+                timestep = t.reshape(1).to(latents.dtype)
+                x_cond = model(latents, latents_index, layout, timestep, cond)
+                if uncond is not None:
+                    t_val = float(t.item())
+                    if (t_val < high) and ((low == 0) or (t_val > low)):
+                        x_uncond = model(latents, latents_index, layout, timestep, uncond)
+                        output = x_uncond + guidance_scale * (x_cond - x_uncond)
+                    else:
+                        output = x_cond
+                else:
+                    output = x_cond
+                output = output.clamp(clamp_min, clamp_max)
+                noise = torch.randn(output.shape, device=dev, dtype=output.dtype, generator=generator)
+                latents = output * t_next + (1 - t_next) * noise
+                if on_sampling_step is not None:
+                    on_sampling_step(resolution, i + 1, steps)
+            return latents
         finally:
+            _clear_runtime_caches()
             model.cpu()
             gc.collect()
             if torch.cuda.is_available():
@@ -184,8 +318,13 @@ def _install_low_vram_direct3d_patch() -> None:
 
     Direct3DV3Pipeline.to = _staged_to
     d3d_pipe_mod.sample_x0 = _staged_sample_x0
+    sparse_atten_mod.calc_window_partition = _cached_calc_window_partition
+    sparse_dit_mod.calc_window_partition = _cached_calc_window_partition
+    sparse_atten_mod.sparse_windowed_scaled_dot_product_self_attention = _fast_windowed_attn
+    sparse_atten_mod.sparse_scaled_dot_product_attention = _fast_cross_attn
+    sparse_mc_mod.fill_holes_torch = _fast_fill_holes_torch
     _LOW_VRAM_PATCHED = True
-    print("[direct3d-v3] Installed stage-wise denoiser VRAM offloading patch", flush=True)
+    print("[direct3d-v3] Installed v2_fast VRAM + CFG + window-cache + fill_holes patches", flush=True)
 
 
 def _resolve_dinov3_src() -> str:
@@ -250,6 +389,8 @@ def get_vecshape_pipeline():
 
         t_load = time.time()
         pipe = VecShapePipeline.from_pretrained(src, local_files_only=True)
+        if getattr(pipe, "grid", None) is not None:
+            pipe.grid.query_budget = 65536
         if has_local_dino2:
             pipe.vision["model"] = DINOV2_LOCAL_DIR
             pipe.vision["revision"] = None
@@ -455,11 +596,11 @@ def _export_high_and_paint_glbs(
     high_poly_target: int = 450_000,
     paint_poly_target: int = 200_000,
     tex_size: int = 1024,
-) -> Tuple[int, int, int, int]:
+) -> Tuple[int, int, int, int, Dict[str, float]]:
     """
     Cleans raw 1536^3 mesh on GPU with CuMesh into:
     1) high_glb_path: watertight ~450k-face STL-ready GLB
-    2) paint_glb_path: watertight ~200k-face GPU-UV-unwrapped GLB ready for 1:1 PBR painting
+    2) paint_glb_path: watertight ~160k-200k-face GPU-UV-unwrapped GLB ready for 1:1 PBR painting
     """
     import cumesh
 
@@ -467,6 +608,7 @@ def _export_high_and_paint_glbs(
         raw_mesh = raw_mesh.copy()
         raw_mesh.apply_transform(DIRECT3D_GLB_ROT)
 
+    t0 = time.time()
     v_np = np.asarray(raw_mesh.vertices, dtype=np.float32)
     f_np = np.asarray(raw_mesh.faces, dtype=np.int32)
     vertices = torch.from_numpy(v_np).cuda().contiguous()
@@ -497,7 +639,9 @@ def _export_high_and_paint_glbs(
     )
     high_trimesh.export(high_glb_path, file_type="glb")
     high_bytes = os.path.getsize(high_glb_path)
+    t_high = round(time.time() - t0, 2)
 
+    t_s = time.time()
     if cm.num_faces > paint_poly_target:
         cm.simplify(paint_poly_target, verbose=False)
         cm.remove_duplicate_faces()
@@ -505,7 +649,9 @@ def _export_high_and_paint_glbs(
         cm.remove_small_connected_components(1e-4)
         cm.fill_holes(max_hole_perimeter=5e-2)
         cm.unify_face_orientations()
+    t_simplify = round(time.time() - t_s, 2)
 
+    t_u = time.time()
     uv_ok = False
     try:
         out_v, out_f, out_uvs, out_vmaps = cm.uv_unwrap(
@@ -519,18 +665,22 @@ def _export_high_and_paint_glbs(
             verbose=False,
         )
         cm.compute_vertex_normals()
-        out_n = cm.read_vertex_normals()[out_vmaps]
+        vnorms_cpu = cm.read_vertex_normals().cpu()
+        out_n = vnorms_cpu[out_vmaps.long()]
         pv_np = out_v.cpu().numpy()
         pf_np = out_f.cpu().numpy()
-        pn_np = out_n.cpu().numpy()
+        pn_np = out_n.numpy()
         puv_bottom = out_uvs.cpu().numpy()
         uv_ok = len(puv_bottom) == len(pv_np) and float(np.ptp(puv_bottom)) > 1e-4
     except Exception as uv_exc:
-        print(f"[direct3d-v3] CuMesh uv_unwrap notice, falling back to xatlas CPU: {uv_exc}", flush=True)
+        print(f"[direct3d-v3] CuMesh uv_unwrap notice, falling back to capped xatlas CPU: {uv_exc}", flush=True)
 
     if not uv_ok:
         import xatlas
 
+        if cm.num_faces > 45_000:
+            cm.simplify(45_000, verbose=False)
+            cm.unify_face_orientations()
         pv_raw, pf_raw = cm.read()
         pv_r = pv_raw.cpu().numpy()
         pf_r = pf_raw.cpu().numpy()
@@ -539,7 +689,9 @@ def _export_high_and_paint_glbs(
         pf_np = indices
         tmp_m = trimesh.Trimesh(vertices=pv_np, faces=pf_np, process=False)
         pn_np = np.asarray(tmp_m.vertex_normals, dtype=np.float32)
+    t_uv = round(time.time() - t_u, 2)
 
+    t_b = time.time()
     paint_faces_count = int(len(pf_np))
     base_tex = _bake_orthographic_albedo(
         pv_np, pf_np, puv_bottom, pn_np, hi_rgba=hi_rgba, tex_size=tex_size
@@ -564,13 +716,26 @@ def _export_high_and_paint_glbs(
     )
     paint_trimesh.export(paint_glb_path, file_type="glb")
     paint_bytes = os.path.getsize(paint_glb_path)
+    t_bake = round(time.time() - t_b, 2)
+
+    print(
+        f"[direct3d-v3] Export timings: high={t_high}s ({high_faces_count}f), "
+        f"simplify={t_simplify}s, uv={t_uv}s (gpu={uv_ok}, {paint_faces_count}f), bake={t_bake}s",
+        flush=True,
+    )
 
     del cm, vertices, faces, hv, hf, hn
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    return high_bytes, paint_bytes, high_faces_count, paint_faces_count
+    return high_bytes, paint_bytes, high_faces_count, paint_faces_count, {
+        "high_sec": t_high,
+        "simplify_sec": t_simplify,
+        "uv_sec": t_uv,
+        "uv_gpu": 1.0 if uv_ok else 0.0,
+        "bake_sec": t_bake,
+    }
 
 
 def upload_glb_direct(glb_path: str, upload_url: str, public_glb_url: Optional[str] = None) -> str:
@@ -607,7 +772,6 @@ def upload_glb_direct(glb_path: str, upload_url: str, public_glb_url: Optional[s
 def _encode_inline_glb(glb_path: str, workdir: str, fallback_mesh: trimesh.Trimesh) -> Tuple[str, int, int]:
     with open(glb_path, "rb") as fh:
         raw_bytes = fh.read()
-
     gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
     if len(gz_bytes) <= MAX_INLINE_GZIP_BYTES:
         return base64.b64encode(gz_bytes).decode("ascii"), len(raw_bytes), len(gz_bytes)
@@ -640,6 +804,7 @@ def _encode_inline_glb(glb_path: str, workdir: str, fallback_mesh: trimesh.Trime
 
     return base64.b64encode(gz_bytes).decode("ascii"), len(raw_bytes), len(gz_bytes)
 
+
 def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     global _JOBS_SERVED
     t_start = time.time()
@@ -655,6 +820,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ok": True,
             "engine": "direct3d_v3",
+            "handler_version": HANDLER_VERSION,
             "warmed": True,
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
@@ -667,11 +833,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
     randomize_seed = bool(inp.get("randomize_seed", True))
     seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp["seed"])
-    max_tokens = max(40_000, min(200_000, int(inp.get("max_tokens") or 150_000)))
+    max_tokens = max(40_000, min(200_000, int(inp.get("max_tokens") or 120_000)))
     high_poly_target = max(50_000, min(1_500_000, int(inp.get("high_poly_target") or 450_000)))
-    paint_poly_target = max(30_000, min(300_000, int(inp.get("paint_poly_target") or 200_000)))
+    paint_poly_target = max(30_000, min(300_000, int(inp.get("paint_poly_target") or 160_000)))
     tex_size = max(512, min(2048, int(inp.get("texture_size") or 1024)))
-    vecshape_steps = max(10, min(60, int(inp.get("vecshape_steps") or 50)))
+    vecshape_steps = max(10, min(60, int(inp.get("vecshape_steps") or 28)))
     vecshape_latents = max(1024, min(8192, int(inp.get("vecshape_latents") or 4096)))
     vecshape_cfg = float(inp.get("vecshape_cfg") or 5.0)
 
@@ -681,7 +847,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     elif steps_override is not None:
         steps_arg = max(5, min(30, int(steps_override)))
     else:
-        steps_arg = 15
+        steps_arg = {512: 12, 1024: 12, 1536: 12}
 
     cfg_override = inp.get("guidance_scale")
     if isinstance(cfg_override, dict):
@@ -773,7 +939,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         t_exp = time.time()
         high_glb_path = os.path.join(workdir, "model_high.glb")
         paint_glb_path = os.path.join(workdir, "model_paint.glb")
-        high_bytes, paint_bytes, high_faces, paint_faces = _export_high_and_paint_glbs(
+        high_bytes, paint_bytes, high_faces, paint_faces, export_timings = _export_high_and_paint_glbs(
             refined_mesh,
             hi_rgba=raw_img,
             high_glb_path=high_glb_path,
@@ -801,6 +967,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
         result: Dict[str, Any] = {
             "engine": "direct3d_v3",
+            "handler_version": HANDLER_VERSION,
             "seed": seed,
             "resolution": resolution,
             "raw_faces": int(len(refined_mesh.faces)),
@@ -812,6 +979,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "direct3d_sec": direct3d_sec,
             "gen_sec": gen_sec,
             "export_sec": export_sec,
+            "export_timings": export_timings,
             "upload_sec": upload_sec,
             "total_sec": round(time.time() - t_start, 2),
             "is_first_job": is_first_job,
@@ -825,7 +993,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             b64, raw_sz, gz_sz = _encode_inline_glb(paint_glb_path, workdir, refined_mesh)
             result["glb_gz_base64"] = b64
             result["glb_bytes"] = raw_sz
-            return result
+            result["gz_bytes"] = gz_sz
+
         return result
     finally:
         gc.collect()
@@ -833,6 +1002,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
         shutil.rmtree(workdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
